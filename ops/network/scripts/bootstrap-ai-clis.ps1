@@ -1,7 +1,8 @@
 <#
 Install Claude Code, OpenAI Codex CLI, Gemini CLI, Antigravity CLI (agy) and the
 Hugging Face CLI (hf) on this Windows machine, and register Hugging Face's MCP
-server with Codex and Gemini. Claude Code, Codex, agy and hf are put in place by
+server with Codex and Gemini (Gemini in Windows PowerShell 5.1 only; elsewhere
+the entry is printed). Claude Code, Codex, agy and hf are put in place by
 their official installers, each run in a child PowerShell so that its own exit
 or StrictMode cannot end this script (npm is the fallback for Codex); Gemini CLI
 is an npm package, so Node.js LTS is installed for it; hf's installer needs
@@ -150,9 +151,21 @@ function Invoke-CodexConfig([string]$Dir, [string]$Action) {
 }
 function Test-HfCodexEntry([string]$Json) {
   try {
+    # This JSON is codex's own output, one small object, so ConvertFrom-Json reads it. The values in it
+    # come from the user's config.toml and are compared exactly (Test-Same), not with -cnotcontains.
+    # ConvertFrom-Json refuses the whole text for two header names that differ only in case, or an empty
+    # one: such an entry is reported as incompatible here, which writes nothing.
+    # The entry must be an object: handed an array, member lookup would reach into its elements.
+    if (-not [regex]::IsMatch($Json, '\A[ \t\r\n]*\{')) { return $false }
     $entry = $Json | ConvertFrom-Json -ErrorAction Stop
-    if ($entry.enabled -eq $false -or @('https://huggingface.co/mcp', 'https://huggingface.co/mcp?login') -cnotcontains $entry.transport.url) { return $false }
-    foreach ($tool in $hfDeny) { if (@($entry.disabled_tools) -cnotcontains $tool) { return $false } }
+    # Only "enabled": false switches the server off, as in bash. The member is looked up through
+    # PSObject: under an inherited Set-StrictMode, $entry.enabled throws when codex prints none.
+    $enabled = $entry.PSObject.Properties['enabled']
+    $url = $entry.transport.url
+    if (($null -ne $enabled -and $enabled.Value -is [bool] -and -not $enabled.Value) -or $url -isnot [string] -or -not (Test-HfUrl $url)) { return $false }
+    $have = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($t in @($entry.disabled_tools)) { if ($t -is [string]) { [void]$have.Add($t) } }
+    foreach ($tool in $hfDeny) { if (-not $have.Contains($tool)) { return $false } }
     return $true
   } catch { return $false }
 }
@@ -199,6 +212,8 @@ function Read-Utf8([byte[]]$Bytes) {
 $jsonString = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4}))*"'
 $jsonScalar = '-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null'
 $jsonToken = [regex]($jsonString + '|' + $jsonScalar + '|[{}\[\],:]')
+# The same tokens and the whitespace between them, each match held (\G) to the end of the one before.
+$jsonLex = [regex]('\G(?:[ \t\r\n]+|' + $jsonString + '|' + $jsonScalar + '|[{}\[\],:])')
 $jsonMember = [regex]('(' + $jsonString + ')([ \t\r\n]*:)?|[{}]')
 $jsonEscape = [regex]'\\(?:u([0-9A-Fa-f]{4})|(["\\/bfnrt]))'
 $jsonUnescape = [Text.RegularExpressions.MatchEvaluator]{ param($e) if ($e.Groups[1].Success) { [string][char][Convert]::ToInt32($e.Groups[1].Value, 16) } else { switch -CaseSensitive ($e.Groups[2].Value) { 'b' { "`b" } 'f' { "`f" } 'n' { "`n" } 'r' { "`r" } 't' { "`t" } default { $e.Groups[2].Value } } } }
@@ -206,23 +221,38 @@ $jsonString = [regex]$jsonString
 $jsonScalar = [regex]$jsonScalar
 $jsonWs = [regex]'[ \t\r\n]+'
 $jsonFold = [regex]'\{(?:":[0"](?:,":[0"])*)?\}|\[(?:[0"](?:,[0"])*)?\]'
+# Nesting deeper than this is left for manual review, here and in the bash validator.
+$jsonMaxDepth = 100
+# Exact equality, character for character, as bash's == compares. -ceq, -cne and -cnotcontains compare
+# by culture and skip zero-width and other invisible characters: "hf_jobs" followed by U+200D would
+# equal "hf_jobs". Nothing read from a settings file is compared with them.
+function Test-Same([string]$A, [string]$B) { return [string]::Equals($A, $B, [StringComparison]::Ordinal) }
+function Test-HfUrl([string]$Url) { return (Test-Same $Url $hfUrl) -or (Test-Same $Url ($hfUrl + '?login')) }
 function Test-StrictJson([string]$T) {
-  # Read left to right, every character outside whitespace must belong to a token.
-  if ($jsonWs.Replace($jsonToken.Replace($T, ''), '') -cne '') { return $false }
+  # Read left to right, every character must belong to a token or to the whitespace between tokens.
+  # The scan stops at the first character that fits neither; unanchored, it would start again at
+  # every quote of a string that never closes, which takes minutes on a large broken file.
+  if ($jsonLex.Replace($T, '').Length -ne 0) { return $false }
   # Then the structure: strings become ", other scalars 0, and well-formed innermost arrays and
-  # objects fold to 0 until a single value is left.
+  # objects fold to 0 until a single value is left. One pass folds one level of nesting, so
+  # $jsonMaxDepth passes fold a document nested that deep; a deeper one is left unfolded.
   $s = $jsonWs.Replace($jsonScalar.Replace($jsonString.Replace($T, '"'), '0'), '')
-  do { $prev = $s; $s = $jsonFold.Replace($s, '0') } while ($s -cne $prev)
-  return $s -ceq '0' -or $s -ceq '"'
+  for ($pass = 0; $pass -lt $jsonMaxDepth -and $s.Length -gt 1; $pass++) {
+    $before = $s.Length
+    $s = $jsonFold.Replace($s, '0')
+    if ($s.Length -eq $before) { break }  # nothing folded: not well formed
+  }
+  return (Test-Same $s '0') -or (Test-Same $s '"')
 }
-# A repeated key at any depth needs manual review, as in the bash validator: ConvertFrom-Json keeps
-# one of them, the client may keep another. Keys compare as decoded text; only escaped ones need decoding.
+# A repeated key at any depth needs manual review, as in the bash validator: a reader keeps one of
+# them, the client may keep another. Keys compare as decoded text; only escaped ones need decoding.
 function Test-UniqueKeys([string]$T) {
   $open = New-Object 'Collections.Generic.Stack[object]'
   foreach ($m in $jsonMember.Matches($T)) {
     $v = $m.Value
-    if ($v -ceq '{') { $open.Push((New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal))) }
-    elseif ($v -ceq '}') { [void]$open.Pop() }
+    $c = [int]$v[0]
+    if ($c -eq 123) { $open.Push([Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)) }  # {
+    elseif ($c -eq 125) { [void]$open.Pop() }  # }
     elseif ($m.Groups[2].Success) {
       $k = $m.Groups[1].Value
       $k = $k.Substring(1, $k.Length - 2)
@@ -233,61 +263,111 @@ function Test-UniqueKeys([string]$T) {
   }
   return $true
 }
-function Skip-JsonWs([string]$T, [int]$i) {
-  while ($i -lt $T.Length -and " `t`r`n".IndexOf($T[$i]) -ge 0) { $i++ }
-  return $i
+# The text of a JSON string token: quotes off, escapes decoded.
+function Get-JsonText([string]$Token) {
+  $s = $Token.Substring(1, $Token.Length - 2)
+  if ($s.IndexOf([char]92) -ge 0) { $s = $jsonEscape.Replace($s, $jsonUnescape) }
+  return $s
 }
-# A member by its exact name. PowerShell's own property lookup ignores case ("MCPServers" would
-# find mcpServers) where bash's dict does not, so every member is matched with -ceq. $null if absent.
-function Get-JsonMember($Obj, [string]$Name) {
-  return $Obj.PSObject.Properties | Where-Object { $_.Name -ceq $Name } | Select-Object -First 1
-}
-# 0 compatible, 3 absent, 1 unsupported/incompatible. Use properties, not a textual key match.
-function Get-HfClientState([string]$Client) {
-  $geminiDir = if ($env:GEMINI_CLI_HOME) { $env:GEMINI_CLI_HOME } else { $env:USERPROFILE }
-  $cfg = Join-Path $geminiDir '.gemini\settings.json'
-  if ($Client -eq 'claude') {
-    $dir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { $env:USERPROFILE }
-    $cfg = Join-Path $dir '.claude.json'
+# The members of the JSON object whose "{" is token $At: decoded name -> index of the first token of
+# its value. The names go into an ordinal dictionary, as bash's dict holds them. PowerShell's own
+# member lookup ignores case ("MCPServers" would find mcpServers), and ConvertFrom-Json refuses a
+# whole file for an "a" beside an "A" or for an empty name, so neither reads a settings file here.
+# Token characters are compared as numbers: 123 {  125 }  91 [  93 ]  34 "  58 :  44 ,
+function Get-JsonMembers($Tok, [int]$At) {
+  $members = New-Object 'Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
+  $depth = 0
+  for ($i = $At; $i -lt $Tok.Count; $i++) {
+    $c = [int]$Tok[$i].Value[0]
+    # Directly inside this object (depth 1), a string followed by a colon is a member name.
+    if ($c -eq 123 -or $c -eq 91) { $depth++ }
+    elseif ($c -eq 125 -or $c -eq 93) { $depth--; if ($depth -eq 0) { break } }
+    elseif ($depth -eq 1 -and $c -eq 34 -and [int]$Tok[$i + 1].Value[0] -eq 58) { $members[(Get-JsonText $Tok[$i].Value)] = $i + 2 }
   }
-  if (-not (Test-Path -LiteralPath $cfg)) { return 3 }
+  return $members
+}
+# 0 compatible, 3 absent, 1 unsupported/incompatible. The same rules, in the same order, as
+# check_client_hf in bootstrap-ai-clis.sh; both run the cases in ops/network/test/hf-client-cases.json.
+function Read-HfClientState([string]$Client) {
   try {
-    $raw = Read-Utf8 ([IO.File]::ReadAllBytes($cfg))
-    # The root must be an object: [pscustomobject] is [psobject], which a parsed array also passes.
-    if (-not (Test-StrictJson $raw) -or $raw[(Skip-JsonWs $raw 0)] -cne [char]'{' -or -not (Test-UniqueKeys $raw)) { return 1 }
-    $settings = $raw | ConvertFrom-Json -ErrorAction Stop
-    if ($null -eq $settings -or $settings -isnot [pscustomobject]) { return 1 }
-    # Members are read by exact name, and each value must have the type bash expects: an object
-    # entry, string url/type/httpUrl, an array excludeTools. Otherwise manual review, never "compatible".
-    $sp = Get-JsonMember $settings 'mcpServers'
-    if ($null -eq $sp) { return 3 }
-    # A present-but-null mcpServers needs manual review, as in the bash validator; absent means absent.
-    $servers = $sp.Value
-    if ($servers -isnot [pscustomobject]) { return 1 }
-    $property = Get-JsonMember $servers 'huggingface'
-    if ($null -eq $property) { return 3 }
-    $entry = $property.Value
-    if ($entry -isnot [pscustomobject]) { return 1 }
-    $p = @{}
-    foreach ($name in 'url', 'type', 'httpUrl', 'excludeTools') {
-      $m = Get-JsonMember $entry $name
-      if ($null -ne $m) { $p[$name] = $m.Value }
-    }
-    foreach ($name in 'url', 'type', 'httpUrl') { if ($p.ContainsKey($name) -and $p[$name] -isnot [string]) { return 1 } }
-    $urls = @($hfUrl, "$($hfUrl)?login")
+    # Only the requested client's path is built, so a broken GEMINI_CLI_HOME cannot spoil Claude's
+    # answer. .NET joins the names: Join-Path reports an error for a drive that does not exist.
     if ($Client -eq 'claude') {
-      if ($p['type'] -cne 'http' -or -not $p.ContainsKey('url') -or $urls -cnotcontains $p['url']) { return 1 }
+      $dir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { $env:USERPROFILE }
+      if (-not $dir) { return 1 }
+      $cfg = [IO.Path]::Combine($dir, '.claude.json')
     } else {
-      # Gemini CLI 0.61 writes url + type "http"; older settings carry the deprecated httpUrl. Both count.
-      $gurl = if ($p.ContainsKey('httpUrl')) { $p['httpUrl'] } elseif ($p['type'] -ceq 'http') { $p['url'] } else { $null }
-      if ($null -eq $gurl -or $urls -cnotcontains $gurl) { return 1 }
-      # A string or object here is not a list of tools, even if PowerShell would iterate it.
-      $tools = $p['excludeTools']
-      if (-not ($tools -is [array])) { return 1 }
-      foreach ($tool in $hfDeny) { if (@($tools | Where-Object { $_ -is [string] }) -cnotcontains $tool) { return 1 } }
+      $dir = if ($env:GEMINI_CLI_HOME) { $env:GEMINI_CLI_HOME } else { $env:USERPROFILE }
+      if (-not $dir) { return 1 }
+      $cfg = [IO.Path]::Combine($dir, '.gemini', 'settings.json')
     }
+    # The folder must be a full path on a root that exists, or manual review. The client would look for
+    # a relative folder from wherever it is started; here PowerShell and .NET would each start from a
+    # different one (the process's current folder does not follow Set-Location). The folder is tested as
+    # it was given, not the joined path: PowerShell 7 joins "C:" and a name as "C:\name", a full path,
+    # where Windows PowerShell 5.1 gives "C:name". And a drive that is not there is not "no file".
+    $full = if ([IO.Path]::DirectorySeparatorChar -eq [char]47) { '^/' } else { '^(?:[A-Za-z]:[\\/]|[\\/]{2})' }
+    if (-not [regex]::IsMatch($dir, $full) -or -not [IO.Directory]::Exists([IO.Path]::GetPathRoot($cfg))) { return 1 }
+    # "No file" (3) only when nothing bears the name. GetAttributes sees the name itself, so a dangling
+    # link is found, then cannot be opened: manual review, like any other file that cannot be read.
+    try { [void][IO.File]::GetAttributes($cfg) }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return 3 }
+    $raw = Read-Utf8 ([IO.File]::ReadAllBytes($cfg))
+    if (-not (Test-StrictJson $raw) -or -not (Test-UniqueKeys $raw)) { return 1 }
+    $tok = $jsonToken.Matches($raw)
+    # The root must be an object.
+    if ([int]$tok[0].Value[0] -ne 123) { return 1 }
+    $at = 0
+    $root = Get-JsonMembers $tok 0
+    if (-not $root.TryGetValue('mcpServers', [ref]$at)) { return 3 }
+    # An mcpServers that is null, an array or a string needs manual review; absent means absent.
+    if ([int]$tok[$at].Value[0] -ne 123) { return 1 }
+    $servers = Get-JsonMembers $tok $at
+    if (-not $servers.TryGetValue('huggingface', [ref]$at)) { return 3 }
+    if ([int]$tok[$at].Value[0] -ne 123) { return 1 }
+    $entry = Get-JsonMembers $tok $at
+    # url, type and httpUrl are strings wherever they appear, for either client.
+    $p = New-Object 'Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
+    foreach ($name in 'url', 'type', 'httpUrl') {
+      if ($entry.TryGetValue($name, [ref]$at)) {
+        $t = $tok[$at].Value
+        if ([int]$t[0] -ne 34) { return 1 }
+        $p[$name] = Get-JsonText $t
+      }
+    }
+    $typed = $p.ContainsKey('url') -and $p.ContainsKey('type') -and (Test-Same $p['type'] 'http')
+    if ($Client -eq 'claude') {
+      if ($typed -and (Test-HfUrl $p['url'])) { return 0 }
+      return 1
+    }
+    # Gemini CLI 0.61 writes url + type "http"; older settings carry the deprecated httpUrl. Either
+    # counts, and whichever of the two is present must be the Hugging Face URL.
+    if (-not ($p.ContainsKey('httpUrl') -or $typed)) { return 1 }
+    foreach ($name in 'httpUrl', 'url') { if ($p.ContainsKey($name) -and -not (Test-HfUrl $p[$name])) { return 1 } }
+    # excludeTools must be an array of strings that holds every blocked tool. The names are collected
+    # and looked up here, in an ordinal set: handed back from a function, a list of one would arrive
+    # as a bare string.
+    if (-not $entry.TryGetValue('excludeTools', [ref]$at)) { return 1 }
+    if ([int]$tok[$at].Value[0] -ne 91) { return 1 }
+    $have = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    for ($i = $at + 1; ; $i++) {
+      $t = $tok[$i].Value
+      $c = [int]$t[0]
+      if ($c -eq 93) { break }
+      if ($c -eq 44) { continue }
+      if ($c -ne 34) { return 1 }  # an item that is not a string
+      [void]$have.Add((Get-JsonText $t))
+    }
+    foreach ($tool in $hfDeny) { if (-not $have.Contains($tool)) { return 1 } }
     return 0
   } catch { return 1 }
+}
+# Exactly one integer leaves here, whatever the reader wrote to the pipeline: the callers test the
+# state with -eq, which on a list is a filter and could take stray output for "compatible".
+function Get-HfClientState([string]$Client) {
+  try { $state = @(Read-HfClientState $Client) } catch { return 1 }
+  if ($state.Count -eq 1 -and $state[0] -is [int]) { return $state[0] }
+  return 1
 }
 # Gemini's settings.json is only ever created, never edited: an existing file (which may hold other
 # servers' settings) is left byte-for-byte as it is and the entry is printed for a manual paste.
@@ -470,11 +550,13 @@ if (-not $SkipHf) {
     $state = Get-HfClientState 'gemini'
     if ($state -eq 0) { Log 'gemini: compatible user huggingface MCP server already configured; left as is' }
     elseif ($state -eq 3) {
-      $rc = Add-GeminiHf
+      # Add-GeminiHf joins the folder names with Join-Path before its own try. A folder that cmdlet
+      # cannot take would end the whole run here; it is recorded as "could not create" instead.
+      $rc = try { Add-GeminiHf } catch { 1 }
       if ($rc -eq 0 -and (Get-HfClientState 'gemini') -eq 0) { Log 'gemini: created user settings with the huggingface MCP server' }
       elseif ($rc -eq 4) { Add-Failure 'hf-mcp-gemini' 'gemini: huggingface entry not added (manual step above)' }
       else { Add-Failure 'hf-mcp-gemini' 'gemini: could not create user settings' }
-    } else { Add-Failure 'hf-mcp-gemini' 'gemini: user settings need manual review (commented/unsupported JSON, a repeated key, an incompatible URL or missing blocked tools); left unchanged' }
+    } else { Add-Failure 'hf-mcp-gemini' 'gemini: user settings need manual review (commented/unsupported JSON, a repeated key, a wrongly shaped entry, an incompatible URL, missing blocked tools, a settings file that cannot be read, or a settings folder that is not a full path); left unchanged' }
   }
   if ($WithClaudeHfMcp -and -not $SkipClaude -and (Have 'claude')) {
     $state = Get-HfClientState 'claude'
