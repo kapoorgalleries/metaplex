@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Install Claude Code, OpenAI Codex CLI, Gemini CLI, Antigravity CLI (agy) and
 # the Hugging Face CLI (hf) on this macOS or Linux machine, and register Hugging
-# Face's MCP server with Codex and Gemini. Claude Code, Codex and agy are native
+# Face's MCP server with Codex and Gemini (Gemini on Linux only; elsewhere the
+# entry is printed). Claude Code, Codex and agy are native
 # binaries put in place by their official installers (npm is the fallback for
 # Codex); Gemini CLI is an npm package, so Node.js 20+ is installed for it; hf
 # comes from its official installer, which needs Python 3.10+. Idempotent: rerun
@@ -28,7 +29,7 @@ Usage: bootstrap-ai-clis.sh [--skip-claude] [--skip-codex] [--skip-gemini] [--sk
                             [--with-node] [--skip-hf] [--with-claude-hf-mcp]
 Installs or updates Claude Code, Codex CLI, Gemini CLI, Antigravity CLI (agy) and the Hugging Face
 CLI (hf; Node.js 20+ for Gemini, Python 3.10+ for hf), and registers Hugging Face's MCP server with
-Codex and Gemini.
+Codex and Gemini (Gemini on Linux only; elsewhere it prints the entry to add by hand).
   --skip-claude|--skip-codex|--skip-gemini|--skip-agy   leave that CLI alone
   --skip-hf             no hf CLI and no Hugging Face MCP registration
   --with-claude-hf-mcp  also register the Hugging Face MCP server with Claude Code (see register_hf_mcp)
@@ -313,7 +314,7 @@ install_hf() {
 # User-scope registration must not mistake this checkout's project entry for the user's.
 # Codex parses a private candidate config outside the checkout before any append. Existing
 # entries are preserved, but an incompatible URL/tool filter is an installation failure.
-# Gemini gets a literal ${HF_TOKEN} reference, never the value, inserted into its settings as text.
+# Gemini gets a literal ${HF_TOKEN} reference, never the value, in the settings file it creates.
 # Never `gemini mcp add` (or `remove`): Gemini 0.61 writes back the whole mcpServers map as loaded,
 # with every ${VAR} already expanded, so another server's secret would be saved in the clear.
 # Claude is opt-in because a local entry can mask a claude.ai connector.
@@ -333,14 +334,16 @@ json_python() {
 check_hf_json() {  # codex get --json on stdin
   local py
   py="$(json_python)" || return 1
-  "$py" -c 'import json, sys
+  # Standard error is closed off around the command, so that bash is silent too: it reports an
+  # interpreter that is missing, or killed by a signal, itself.
+  { "$py" -I -c 'import json, sys
 try:
     s = json.load(sys.stdin)
     required = set("hf_jobs create_repo dynamic_space hf_sandbox hf_sandbox_exec hf_sandbox_fs".split())
     valid = s.get("transport", {}).get("url") in ("https://huggingface.co/mcp", "https://huggingface.co/mcp?login") and s.get("enabled", True) is not False and required.issubset(s.get("disabled_tools") or [])
     sys.exit(0 if valid else 1)
 except (ValueError, TypeError, AttributeError):
-    sys.exit(1)'
+    sys.exit(1)' >/dev/null; } 2>/dev/null
 }
 register_codex_hf() (
   # Subshell confines cleanup/traps and config overrides to this operation.
@@ -380,37 +383,81 @@ register_codex_hf() (
   log "codex: added the user huggingface MCP server"
 )
 check_client_hf() {  # client; 0 compatible, 3 absent, 1 unsupported/incompatible; no secret output
-  local py cfg="${GEMINI_CLI_HOME:-$HOME}/.gemini/settings.json"
-  [ "$1" != claude ] || cfg="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
+  local py dir="${GEMINI_CLI_HOME:-$HOME}" cfg
+  cfg="$dir/.gemini/settings.json"
+  [ "$1" != claude ] || { dir="${CLAUDE_CONFIG_DIR:-$HOME}"; cfg="$dir/.claude.json"; }
+  # A folder that is not a full path (or no folder at all) is not looked into: the client would look
+  # for it from wherever it is started, not from here. A Windows drive or share path is a full one
+  # only in a Windows shell (Git Bash, MSYS, Cygwin), which inherits them; elsewhere it is relative.
+  case "$dir" in
+    /*) ;;
+    [A-Za-z]:[\\/]*|\\\\*) case "${OS:-}" in MINGW*|MSYS*|CYGWIN*) ;; *) return 1 ;; esac ;;
+    *) return 1 ;;
+  esac
   py="$(json_python)" || return 1
-  "$py" - "$cfg" "$1" <<'PYJSON'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-if not p.exists():
-    sys.exit(3)
+  # -I: only the standard library is imported, never a json.py lying in the current directory or on
+  # PYTHONPATH. Nothing is printed, whatever happens: the code below writes nothing, but an
+  # interpreter may when it starts or dies, and bash itself reports one that is missing or killed by
+  # a signal, so standard error is closed off around the command. Any status other than 0 and 3 is
+  # manual review.
+  { "$py" -I - "$cfg" "$1" >/dev/null <<'PYJSON'
+import json, os, pathlib, sys
+# The same rules, in the same order, as Read-HfClientState in bootstrap-ai-clis.ps1; both run the cases
+# in ops/network/test/hf-client-cases.json. Names and values compare exactly, character for character.
 def reject(constant):  # json.loads alone takes NaN and Infinity; JSON does not
     raise ValueError(constant)
 def unique(pairs):  # a repeated key at any depth: json.loads keeps the last, the client may keep another
     if len({k for k, _ in pairs}) != len(pairs):
         raise ValueError("duplicate key")
     return dict(pairs)
+def too_deep(root, limit=100):  # more than limit levels of nesting, the root object being level 1
+    layer = [root]
+    for _ in range(limit):  # each pass moves to the arrays and objects one level further in
+        layer = [c for v in layer for c in (v.values() if isinstance(v, dict) else v) if isinstance(c, (dict, list))]
+        if not layer:
+            return False
+    return True
 try:
-    settings = json.loads(p.read_text(encoding="utf-8-sig"), parse_constant=reject, object_pairs_hook=unique)
+    # "No file" (3) only when nothing bears the name. A dangling link, or a folder that cannot be
+    # entered, is something that cannot be read: manual review (1), as every other error is.
+    try:
+        os.lstat(sys.argv[1])
+    except (FileNotFoundError, NotADirectoryError):
+        sys.exit(3)
+    # Numbers are never used. Reading every integer as 0 keeps Python's 4300-digit limit from sending
+    # a valid file to manual review, which the .ps1 (it converts no numbers) would not do.
+    text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig")
+    settings = json.loads(text, parse_constant=reject, object_pairs_hook=unique, parse_int=lambda digits: 0)
+    if not isinstance(settings, dict) or too_deep(settings):
+        sys.exit(1)
     servers = settings.get("mcpServers", {})
     if not isinstance(servers, dict):
         sys.exit(1)
     if "huggingface" not in servers:
         sys.exit(3)
     s = servers["huggingface"]
+    # The entry is an object, and url, type and httpUrl are strings wherever they appear, for either client.
+    if not isinstance(s, dict) or any(k in s and not isinstance(s[k], str) for k in ("url", "type", "httpUrl")):
+        sys.exit(1)
     required = set("hf_jobs create_repo dynamic_space hf_sandbox hf_sandbox_exec hf_sandbox_fs".split())
     urls = ("https://huggingface.co/mcp", "https://huggingface.co/mcp?login")
-    # Gemini CLI 0.61 writes url + type "http"; older settings carry the deprecated httpUrl. Both count.
-    gemini_url = s.get("httpUrl") if "httpUrl" in s else (s.get("url") if s.get("type") == "http" else None)
-    valid = (s.get("url") in urls and s.get("type") == "http") if sys.argv[2] == "claude" else (gemini_url in urls and required.issubset(s.get("excludeTools") or []))
+    if sys.argv[2] == "claude":
+        valid = s.get("url") in urls and s.get("type") == "http"
+    else:
+        # Gemini CLI 0.61 writes url + type "http"; older settings carry the deprecated httpUrl. Either
+        # counts, and whichever of the two is present must be the Hugging Face URL.
+        usable = "httpUrl" in s or ("url" in s and s.get("type") == "http")
+        # excludeTools must be a list of strings: an object would pass issubset through its keys, and a
+        # list must not hide an item of another shape.
+        tools = s.get("excludeTools")
+        valid = (usable and all(s[k] in urls for k in ("httpUrl", "url") if k in s)
+                 and isinstance(tools, list) and all(isinstance(t, str) for t in tools) and required.issubset(tools))
     sys.exit(0 if valid else 1)
 except (ValueError, OSError, TypeError, AttributeError, RecursionError):  # RecursionError: absurdly deep nesting
     sys.exit(1)
 PYJSON
+  } 2>/dev/null
+  case $? in 0) return 0 ;; 3) return 3 ;; *) return 1 ;; esac
 }
 add_gemini_hf() {  # 0 created; 4 nothing written, snippet printed (settings.json exists, or not Linux); 1 could not create
   # Gemini's settings.json is only ever created, never edited: an existing file (which may hold other
@@ -488,7 +535,7 @@ register_hf_mcp() {
         warn "gemini: could not create user settings"; failed hf-mcp-gemini
       fi
     else
-      warn "gemini: user settings need manual review (commented/unsupported JSON, a repeated key, an incompatible URL or missing blocked tools); left unchanged"; failed hf-mcp-gemini
+      warn "gemini: user settings need manual review (commented/unsupported JSON, a repeated key, a wrongly shaped entry, an incompatible URL, missing blocked tools, a settings file that cannot be read, or a settings folder that is not a full path); left unchanged"; failed hf-mcp-gemini
     fi
   fi
   if [ "$CLAUDE_HF_MCP" = 1 ] && [ "$SKIP_CLAUDE" = 0 ] && have claude; then

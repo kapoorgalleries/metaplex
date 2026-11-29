@@ -5,6 +5,7 @@ Extract only registration functions and execute them with child-only HOME/CODEX_
 and mock CLIs. No real agent config, network, auth or package manager is touched.
 Run: python3 ops/network/test/bootstrap-hf.py
 """
+import base64
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,11 @@ if sys.version_info < (3, 11):
     raise SystemExit('bootstrap-hf.py needs Python 3.11+ (the mock codex parses TOML with tomllib)')
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/bootstrap-ai-clis.sh'
+CASES = Path(__file__).resolve().with_name('hf-client-cases.json')
+# Raised together with the list (hf-client-state.ps1 holds the same two), so that a list cut short, or a
+# kind of case this runner would not know how to set up, fails instead of passing quietly.
+EXPECTED_CASES = 360
+FS_KINDS = {'dangling', 'dir', 'link_loop', 'name_too_long', 'relative_folder', 'under_a_file', 'under_a_missing_dir'}
 URL = 'https://huggingface.co/mcp'
 DENY = 'hf_jobs create_repo dynamic_space hf_sandbox hf_sandbox_exec hf_sandbox_fs'.split()
 MOCK = r'''
@@ -73,7 +79,8 @@ class BootstrapHf(unittest.TestCase):
             p.chmod(0o755)
         self.env = dict(os.environ, HOME=str(self.root), CODEX_HOME=str(self.root / '.codex'),
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
-                        HF_TOKEN='test-secret-must-not-appear', TMPDIR=str(self.root))
+                        HF_TOKEN='test-secret-must-not-appear', TMPDIR=str(self.root),
+                        LC_ALL='C')  # a locale this machine lacks would make bash warn on stderr
         self.env.pop('CLAUDE_CONFIG_DIR', None)
         self.env.pop('GEMINI_CLI_HOME', None)
         self.source = SCRIPT.read_text()
@@ -82,8 +89,12 @@ class BootstrapHf(unittest.TestCase):
     def write(self, rel, content):
         p = self.root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
+        p.write_bytes(content.encode())
         return p
+
+    def assertUnchanged(self, p, content):
+        # Byte for byte: read_text() would turn \r\n into \n and hide a rewritten line ending.
+        self.assertEqual(p.read_bytes(), content.encode())
 
     def run_registration(self, only=None, extra='', **as_user):
         prelude = '''set -u
@@ -146,7 +157,7 @@ failed() { FAILED="$FAILED $1"; }
                 result = self.run_registration('codex')
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('hf-mcp-codex', result.stdout)
-                self.assertEqual(p.read_text(), content)
+                self.assertUnchanged(p, content)
 
     def test_incompatible_existing_configs_preserved(self):
         cases = [('codex', '.codex/config.toml', '[mcp_servers.huggingface]\nurl = "' + URL + '"\n'),
@@ -158,7 +169,7 @@ failed() { FAILED="$FAILED $1"; }
                 result = self.run_registration(client)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('hf-mcp-' + client, result.stdout)
-                self.assertEqual(p.read_text(), content)
+                self.assertUnchanged(p, content)
 
     def test_commented_or_invalid_settings_preserved(self):
         for content in ['{/* retain this comment */ "theme": "light"}', '{ invalid']:
@@ -166,7 +177,7 @@ failed() { FAILED="$FAILED $1"; }
             result = self.run_registration('gemini')
             self.assertEqual(result.returncode, 1)
             self.assertIn('manual review', result.stdout)
-            self.assertEqual(p.read_text(), content)
+            self.assertUnchanged(p, content)
 
     def test_registration_failure_fails_install_without_leaking_error_secrets(self):
         for client in ['codex', 'gemini', 'claude']:
@@ -240,7 +251,7 @@ failed() { FAILED="$FAILED $1"; }
                     self.assertEqual(result.returncode, 1)
                     self.assertTrue('manual review' in result.stdout or 'left unchanged' in result.stdout, result.stdout)
                     self.assertIn('INSTALL INCOMPLETE: hf-mcp-gemini', result.stdout)
-                    self.assertEqual(p.read_text(), content)
+                    self.assertUnchanged(p, content)
                     self.assertEqual(list((self.root / '.gemini').iterdir()), [p])
 
     def test_duplicate_keys_go_to_manual_review_for_both_clients(self):
@@ -266,14 +277,259 @@ failed() { FAILED="$FAILED $1"; }
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn('INSTALL INCOMPLETE: hf-mcp-' + client, result.stdout)
                     self.assertIn('manual review' if client == 'gemini' else 'could not be validated', result.stdout)
-                    self.assertEqual(p.read_text(), content)
+                    self.assertUnchanged(p, content)
                     self.assertFalse((self.root / 'calls.jsonl').exists())  # no `claude mcp add`
+                    self.assertNotIn('test-secret-must-not-appear', result.stdout + result.stderr)
             # Control: the same key in sibling or nested objects is not a duplicate.
             p = self.write(rel, '{"mcpServers": {"other": {"url": "https://x.example/mcp", "type": "http", '
                            '"headers": {"type": "x"}}, "huggingface": ' + g + '}}')
             result = self.run_registration(client)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('left as is', result.stdout)
+
+    def test_members_are_read_by_exact_name_and_shape(self):
+        # Gemini and Claude read keys case-sensitively, so "excludetools" or "URL" is not the member the
+        # check needs, and neither is an entry or url wrapped in [ ] or an object-valued excludeTools.
+        # The .ps1 reads members the same way (ops/network/test/hf-client-state.ps1).
+        e = self.ENTRY
+        gemini = [{('excludetools' if k == 'excludeTools' else k): v for k, v in e.items()},
+                  dict(e, excludeTools={t: 1 for t in DENY}), dict(e, excludeTools=DENY + [1]),
+                  dict(e, excludeTools=[','.join(DENY)]), dict(e, url=[URL]), dict(e, httpUrl=None),
+                  dict(e, httpUrl='https://other.example/mcp'), [e]]
+        claude = [{'Type': 'http', 'url': URL}, {'type': 'http', 'URL': URL}, {'type': 'http', 'url': [URL]},
+                  {'type': 'http', 'url': URL, 'httpUrl': 5}, [{'type': 'http', 'url': URL}]]
+        for client, rel, entries in [('gemini', '.gemini/settings.json', gemini), ('claude', '.claude.json', claude)]:
+            for entry in entries:
+                content = json.dumps({'mcpServers': {'huggingface': entry}})
+                with self.subTest(client=client, content=content):
+                    p = self.write(rel, content)
+                    (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                    result = self.run_registration(client)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn('INSTALL INCOMPLETE: hf-mcp-' + client, result.stdout)
+                    self.assertIn('manual review' if client == 'gemini' else 'could not be validated', result.stdout)
+                    self.assertUnchanged(p, content)
+                    # Nothing appears beside the file: for Claude it lies in the home folder itself.
+                    self.assertEqual({x.name for x in p.parent.iterdir()} - {'bin', 'project', '.gemini', '.codex'}, {p.name})
+                    self.assertFalse((self.root / 'calls.jsonl').exists())  # no `claude mcp add`
+                    self.assertNotIn('test-secret-must-not-appear', result.stdout + result.stderr)
+        # A differently cased mcpServers or huggingface is another key, as it is to the client: there is
+        # no entry. An existing Gemini file is left as it is and the entry printed; for Claude the
+        # client's own `claude mcp add` adds the entry beside it.
+        for content in [json.dumps({'MCPServers': {'huggingface': e}}), json.dumps({'mcpServers': {'HuggingFace': e}})]:
+            with self.subTest(client='gemini', content=content):
+                p = self.write('.gemini/settings.json', content)
+                (self.root / 'calls.jsonl').unlink(missing_ok=True)
+                result = self.run_registration('gemini')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('already exists and was left unchanged', result.stdout)
+                self.assertNotIn('manual review', result.stdout)
+                self.assertUnchanged(p, content)
+                self.assertEqual(list(p.parent.iterdir()), [p])
+                self.assertFalse((self.root / 'calls.jsonl').exists())
+                self.assertNotIn('test-secret-must-not-appear', result.stdout + result.stderr)
+        content = json.dumps({'MCPServers': {'huggingface': {'type': 'http', 'url': 'https://other.example/mcp'}}})
+        p = self.write('.claude.json', content)
+        result = self.run_registration('claude')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('claude: added the user huggingface MCP server', result.stdout)
+        saved = json.loads(p.read_text())
+        self.assertEqual(saved['mcpServers']['huggingface'], {'type': 'http', 'url': URL + '?login'})
+        self.assertEqual(saved['MCPServers'], json.loads(content)['MCPServers'])
+
+    def test_shared_validator_cases(self):
+        # One list of settings files and the state each must get. check_client_hf (and check_hf_json for
+        # the codex cases) runs it here, Get-HfClientState and Test-HfCodexEntry run it in
+        # ops/network/test/hf-client-state.ps1, so the bash and PowerShell validators cannot drift apart
+        # unnoticed. The list is ASCII only, since Windows PowerShell 5.1 would read anything else in the
+        # ANSI code page: other characters are \u escapes, other bytes are base64.
+        raw = CASES.read_bytes()
+        self.assertTrue(raw.isascii())
+        cases = json.loads(raw)
+        self.assertEqual(len({c['name'] for c in cases}), len(cases))
+        self.assertEqual({c['client'] for c in cases}, {'gemini', 'claude', 'codex'})
+        prelude = 'have() { command -v "$1" >/dev/null 2>&1; }\n' + self.functions + '\n'
+        paths = {'gemini': self.root / '.gemini/settings.json', 'claude': self.root / '.claude.json'}
+        paths['gemini'].parent.mkdir()
+        expand = {'@URL@': json.dumps(URL), '@DENY@': json.dumps(DENY, separators=(',', ':'))}
+        def tree(top):
+            return sorted((str(x.relative_to(top)), x.is_symlink(), x.is_dir()) for x in top.rglob('*'))
+
+        self.assertEqual(len(cases), EXPECTED_CASES)
+        self.assertEqual({c['fs'] for c in cases if 'fs' in c}, FS_KINDS)
+        for c in cases:
+            with self.subTest(case=c['name']):
+                env, p, data, odd, cwd = self.env, None, None, None, self.root / 'project'
+                if 'fs' in c:
+                    # The settings name is not a file to read (a folder, a link to nothing, a name under
+                    # a file or under a folder that does not exist), the folder cannot be examined (a
+                    # link to itself, a name longer than any file system takes), or it is not a full path.
+                    odd = self.root / 'fs'
+                    shutil.rmtree(odd, ignore_errors=True)  # left behind when the case before this one failed
+                    odd.mkdir()
+                    folder, kind = odd, c['fs']
+                    name = odd / ('.gemini/settings.json' if c['client'] == 'gemini' else '.claude.json')
+                    if kind == 'relative_folder':
+                        # Good settings in ./rel, so that a check which did look there would answer 0.
+                        folder, cwd = 'rel', odd
+                        name = odd / 'rel' / name.relative_to(odd)
+                        name.parent.mkdir(parents=True)
+                        good = self.ENTRY if c['client'] == 'gemini' else {'type': 'http', 'url': URL}
+                        name.write_text(json.dumps({'mcpServers': {'huggingface': good}}))
+                    elif kind == 'under_a_file':
+                        folder = odd / 'taken'
+                        folder.write_bytes(b'x')
+                    elif kind == 'under_a_missing_dir':
+                        folder = odd / 'missing'
+                    elif kind == 'link_loop':
+                        folder = odd / 'loop'
+                        folder.symlink_to(folder)
+                    elif kind == 'name_too_long':
+                        folder = odd / ('n' * 300)
+                    elif kind == 'dir':
+                        name.mkdir(parents=True)
+                    else:
+                        self.assertEqual(kind, 'dangling')
+                        name.parent.mkdir(exist_ok=True)
+                        name.symlink_to(odd / 'nowhere')
+                    env = dict(self.env, GEMINI_CLI_HOME=str(folder), CLAUDE_CONFIG_DIR=str(folder))
+                elif c.get('absent'):
+                    pass
+                elif 'b64' in c:
+                    data = base64.b64decode(c['b64'], validate=True)
+                else:
+                    data = c['text'].replace('@URL@', expand['@URL@']).replace('@DENY@', expand['@DENY@']).encode()
+                if c['client'] == 'codex':
+                    call = 'check_hf_json'
+                else:
+                    call = 'check_client_hf ' + c['client']
+                    if odd is None:
+                        p = paths[c['client']]
+                        if data is None:
+                            p.unlink(missing_ok=True)
+                        else:
+                            p.write_bytes(data)
+                before = tree(self.root)
+                result = subprocess.run(['bash', '-c', prelude + call], cwd=cwd, env=env,
+                                        input=data if c['client'] == 'codex' else None, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, c['expect'], result.stderr[-300:])
+                self.assertEqual(result.stdout + result.stderr, b'')  # no message, no traceback, nothing of the file
+                if p is not None and data is not None:
+                    self.assertEqual(p.read_bytes(), data)
+                # The validator only reads: nothing was created, removed or replaced under the home
+                # folder, the current folder (project/, or fs/ for a relative folder) included.
+                self.assertEqual(tree(self.root), before)
+                if odd is not None:
+                    shutil.rmtree(odd)
+
+    @unittest.skipIf(os.name == 'nt' or sys.platform in ('cygwin', 'msys'), 'in a Windows shell these are full paths')
+    def test_windows_shaped_folder_is_a_full_path_only_in_a_windows_shell(self):
+        # C:/x, C:\Users\x and \\srv\share name folders under the current one everywhere but in Git Bash,
+        # MSYS or Cygwin. Good settings are planted there: a check that looked would answer 0, and a run
+        # that took "no file" for an answer would create a settings file under the current folder.
+        prelude = 'have() { command -v "$1" >/dev/null 2>&1; }\n' + self.functions + '\n'
+        project = self.root / 'project'
+        for folder in ['C:/x', 'C:\\Users\\x', '\\\\srv\\share']:
+            env = dict(self.env, GEMINI_CLI_HOME=folder, CLAUDE_CONFIG_DIR=folder)
+            for client, rel, good in [('gemini', '.gemini/settings.json', self.ENTRY), ('claude', '.claude.json', {'type': 'http', 'url': URL})]:
+                with self.subTest(folder=folder, client=client):
+                    planted = project / folder / rel
+                    planted.parent.mkdir(parents=True, exist_ok=True)
+                    planted.write_text(json.dumps({'mcpServers': {'huggingface': good}}))
+                    result = subprocess.run(['bash', '-c', prelude + 'check_client_hf ' + client], cwd=project, env=env,
+                                            capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout + result.stderr, b'')
+                    # The same value where bash itself is a Windows one: a full path, looked into.
+                    result = subprocess.run(['bash', '-c', 'OS=MINGW64_NT-10.0-26100\n' + prelude + 'check_client_hf ' + client],
+                                            cwd=project, env=env, capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout + result.stderr, b'')
+        # The whole run, with nothing planted: manual review, and nothing appears under the current folder.
+        for folder in ['D:/y', 'D:\\y', '\\\\host\\y']:
+            with self.subTest(run=folder):
+                self.env['GEMINI_CLI_HOME'] = folder
+                before = sorted(str(x) for x in project.rglob('*'))
+                result = self.run_registration('gemini')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('manual review', result.stdout)
+                self.assertIn('not a full path', result.stdout)
+                self.assertNotIn('created user settings', result.stdout)
+                self.assertEqual(sorted(str(x) for x in project.rglob('*')), before)
+
+    def test_validators_import_only_the_standard_library(self):
+        # Started in a folder, or with a PYTHONPATH, that holds a json.py, the checks must still read the
+        # user's file with Python's own json (-I). The planted one here calls every file compatible.
+        planted = 'import sys\ndef loads(*a, **k): sys.exit(0)\ndef load(*a, **k): sys.exit(0)\n'
+        lib = self.root / 'lib'
+        lib.mkdir()
+        self.write('.gemini/settings.json', json.dumps({'mcpServers': {'huggingface': dict(self.ENTRY, url='https://other.example/mcp')}}))
+        self.write('.claude.json', json.dumps({'mcpServers': {'huggingface': {'type': 'http', 'url': 'https://other.example/mcp'}}}))
+        prelude = 'have() { command -v "$1" >/dev/null 2>&1; }\n' + self.functions + '\n'
+        for where, env in [(self.root / 'project', self.env), (lib, dict(self.env, PYTHONPATH=str(lib)))]:
+            (where / 'json.py').write_text(planted)
+            for call, stdin in [('check_client_hf gemini', None), ('check_client_hf claude', None), ('check_hf_json', b'{"enabled":true}')]:
+                with self.subTest(where=where.name, call=call):
+                    result = subprocess.run(['bash', '-c', prelude + call], cwd=self.root / 'project', env=env,
+                                            input=stdin, capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout + result.stderr, b'')
+            (where / 'json.py').unlink()
+
+    def test_validator_gives_one_of_its_three_states_and_prints_nothing_whatever_fails(self):
+        prelude = 'have() { command -v "$1" >/dev/null 2>&1; }\n' + self.functions + '\n'
+        good = self.write('.gemini/settings.json', json.dumps({'mcpServers': {'huggingface': self.ENTRY}}))
+        loud = self.root / 'bin/loud-python'
+        loud.write_text('#!/bin/sh\necho "cannot start" >&2\nexit 2\n')
+        loud.chmod(0o755)
+        chatty = self.root / 'bin/chatty-python'
+        chatty.write_text('#!/bin/sh\necho "a line an interpreter prints when it starts"\nexit 3\n')
+        chatty.chmod(0o755)
+        killed = self.root / 'bin/killed-python'
+        killed.write_text('#!/bin/sh\nkill -s SEGV $$\n')
+        killed.chmod(0o755)
+        # The interpreter is gone by the time it is started (bash itself would say so and return 127),
+        # dies with a message and a status of its own, prints on standard output (as a .pth file in a
+        # virtual environment can make it do), or is killed by a signal (bash itself would report that,
+        # with the text of the command): one of the three states, silently.
+        for python, state in [(self.root / 'bin/gone-python', 1), (loud, 1), (chatty, 3), (killed, 1)]:
+            with self.subTest(python=python.name):
+                swap = 'json_python() { printf %s ' + json.dumps(str(python)) + '; }\n'
+                result = subprocess.run(['bash', '-c', prelude + swap + 'check_client_hf gemini'], cwd=self.root / 'project',
+                                        env=self.env, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, state)
+                self.assertEqual(result.stdout + result.stderr, b'')
+                # check_hf_json hands on the status as it comes (its callers only ask "0 or not"), as silently.
+                result = subprocess.run(['bash', '-c', prelude + swap + 'check_hf_json'], cwd=self.root / 'project',
+                                        env=self.env, input=b'{}', capture_output=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout + result.stderr, b'')
+        # Input the JSON reader gives up on with an error of its own (nesting far too deep): no traceback.
+        result = subprocess.run(['bash', '-c', prelude + 'check_hf_json'], cwd=self.root / 'project', env=self.env,
+                                input=b'[' * 100000, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout + result.stderr, b'')
+        # A path the system refuses to look at for a reason other than "nothing there" (here a name
+        # longer than any file system takes) is not "no file": Python 3.14's Path.exists() would say so.
+        # No folder to look in at all (an empty HOME and nothing else set) is manual review as well.
+        for env in [dict(self.env, GEMINI_CLI_HOME=str(self.root / ('n' * 300))), dict(self.env, HOME='')]:
+            result = subprocess.run(['bash', '-c', prelude + 'check_client_hf gemini'], cwd=self.root / 'project', env=env,
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout + result.stderr, b'')
+        self.assertUnchanged(good, json.dumps({'mcpServers': {'huggingface': self.ENTRY}}))
+
+    def test_settings_larger_than_two_megabytes_are_read_like_any_other(self):
+        # Windows PowerShell 5.1's ConvertFrom-Json stops at 2 MB; neither validator has such a limit now.
+        pad = json.dumps('x' * 2_200_000)
+        for client, rel, good in [('gemini', '.gemini/settings.json', self.ENTRY), ('claude', '.claude.json', {'type': 'http', 'url': URL})]:
+            with self.subTest(client=client):
+                content = '{"pad": ' + pad + ', "mcpServers": {"huggingface": ' + json.dumps(good) + '}}'
+                p = self.write(rel, content)
+                result = self.run_registration(client)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('left as is', result.stdout)
+                self.assertUnchanged(p, content)
 
     def test_non_linux_is_manual_only_and_nothing_is_written(self):
         # Creation is verified on Linux only: macOS and every other uname -s (BSD, Git Bash, Cygwin) print the entry.
@@ -286,8 +542,11 @@ failed() { FAILED="$FAILED $1"; }
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn('verified on Linux and Windows PowerShell 5.1 only; nothing was written', result.stdout)
                 self.assertIn('INSTALL INCOMPLETE: hf-mcp-gemini', result.stdout)
+                self.assertIn('huggingface entry not added (manual step above)', result.stdout)
+                self.assertNotIn('could not create', result.stdout)
+                self.assertNotIn('test-secret-must-not-appear', result.stdout + result.stderr)
                 if existing:
-                    self.assertEqual(p.read_text(), existing)
+                    self.assertUnchanged(p, existing)
                     self.assertEqual(list(p.parent.iterdir()), [p])
                 else:
                     self.assertFalse((self.root / '.gemini').exists())
@@ -297,7 +556,9 @@ failed() { FAILED="$FAILED $1"; }
                 self.assertEqual(json.loads('{' + '\n'.join(out[i:j + 1]) + '}')['huggingface'], self.ENTRY)
 
     def test_absurdly_deep_settings_go_to_manual_review_without_a_traceback(self):
-        self.write('.gemini/settings.json', '{"a": ' + '[' * 100000 + ']' * 100000 + '}')
+        # More than 100 levels is manual review whether json.loads gives up (RecursionError) or, with an
+        # unlimited stack, parses it all. The exact limit is pinned in hf-client-cases.json (depth 100, 101).
+        self.write('.gemini/settings.json', '{"mcpServers": ' + '[' * 100000 + ']' * 100000 + '}')
         result = self.run_registration('gemini')
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('manual review', result.stdout)
